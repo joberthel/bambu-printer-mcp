@@ -2,12 +2,13 @@
 //
 // MakerWorld:  search and details are public; downloads need MAKERWORLD_TOKEN (the owner's login).
 // Printables:  search and details only. Its downloads sit behind a bot check, which this module does not try to pass.
-// Thingiverse is left out: a bot check blocks even its official API from time to time.
+// Thingiverse: search and details via its official API (THINGIVERSE_TOKEN); the download is gated by a human
+//              check, so it goes through the browser backend (browserDownload), like a person clicking download.
 const AGENT = "bambu-gateway/1.0";
 const TIMEOUT_MS = 30_000;
 const IMAGE_BYTES = 400 * 1024;
 // Downloads and pictures are fetched from these hosts only, so a manipulated answer cannot point into the home network.
-const FILE_HOSTS = /(^|\.)(bblmw\.com|printables\.com)$/;
+const FILE_HOSTS = /(^|\.)(bblmw\.com|printables\.com|thingiverse\.com)$/;
 
 const text = (html, max) => {
   const plain = String(html ?? "").replace(/<(br|\/p|\/li|\/h\d)[^>]*>/gi, "\n").replace(/<[^>]+>/g, "")
@@ -17,7 +18,7 @@ const text = (html, max) => {
 };
 const minutes = (seconds) => seconds ? Math.round(seconds / 60) : undefined;
 
-export function createCatalog({ makerworldToken, fetch = globalThis.fetch } = {}) {
+export function createCatalog({ makerworldToken, thingiverseToken, browserDownload, fetch = globalThis.fetch } = {}) {
   async function json(url, init = {}) {
     const response = await fetch(url, { ...init, headers: { "user-agent": AGENT, accept: "application/json", ...init.headers }, signal: AbortSignal.timeout(TIMEOUT_MS) });
     const body = await response.json().catch(() => undefined);
@@ -97,6 +98,42 @@ export function createCatalog({ makerworldToken, fetch = globalThis.fetch } = {}
     },
   };
 
+  const thingiverseHeaders = { authorization: `Bearer ${thingiverseToken}` };
+  async function thingiverseFiles(id) {
+    const files = await json(`https://api.thingiverse.com/things/${id}/files`, { headers: thingiverseHeaders });
+    return (Array.isArray(files) ? files : []).filter((f) => /\.(stl|3mf)$/i.test(f.name));
+  }
+  const thingiverse = {
+    enabled: Boolean(thingiverseToken),
+    async search(query, limit) {
+      const { hits = [] } = await json(`https://api.thingiverse.com/search/${encodeURIComponent(query)}?${new URLSearchParams({ type: "things", per_page: limit })}`, { headers: thingiverseHeaders });
+      return hits.slice(0, limit).map((hit) => ({
+        id: `thingiverse:${hit.id}`, title: hit.name, author: hit.creator?.name, url: hit.public_url, likes: hit.like_count, image: hit.preview_image || hit.thumbnail,
+        download: browserDownload ? undefined : "only by the user in a browser",
+      }));
+    },
+    async details(id) {
+      const [thing, files] = await Promise.all([json(`https://api.thingiverse.com/things/${id}`, { headers: thingiverseHeaders }), thingiverseFiles(id)]);
+      return {
+        id: `thingiverse:${id}`, title: thing.name, author: thing.creator?.name, url: thing.public_url, license: thing.license, likes: thing.like_count, downloads: thing.download_count,
+        description: text(thing.description, 3000),
+        files: files.map((f) => ({ file_id: String(f.id), type: f.name.split(".").at(-1).toLowerCase(), title: f.name, bytes: f.size })),
+        images: [thing.thumbnail].filter(Boolean),
+        ...(browserDownload ? {} : { download: "only by the user in a browser" }),
+      };
+    },
+    async download(id, fileId, maxBytes) {
+      if (!browserDownload) throw new Error("Thingiverse downloads need the browser backend. Set MODEL_BROWSER=1 on the server, or download the file yourself and use upload_model.");
+      let filename;
+      if (fileId !== undefined) {
+        const file = (await thingiverseFiles(id)).find((f) => String(f.id) === String(fileId));
+        if (!file) throw new Error(`Model ${id} has no file ${fileId}. See get_model.`);
+        filename = file.name;
+      }
+      return browserDownload({ source: "thingiverse", rawId: String(id), filename, maxBytes });
+    },
+  };
+
   const graphql = async (query, variables) => {
     const { data, errors } = await json("https://api.printables.com/graphql/", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ query, variables }) });
     if (!data) throw new Error(`Printables: ${errors?.[0]?.message ?? "no data"}`);
@@ -121,16 +158,19 @@ export function createCatalog({ makerworldToken, fetch = globalThis.fetch } = {}
         download: "only by the user in a browser", images: (print.images ?? []).map(printablesImage).filter(Boolean),
       };
     },
-    async download(id) {
+    async download(id, _fileId, maxBytes) {
+      if (browserDownload) return browserDownload({ source: "printables", rawId: String(id), maxBytes });
       throw new Error(`Printables allows downloads only in a browser. Ask the user to open https://www.printables.com/model/${id}/files and put the file into the server's models folder.`);
     },
   };
 
-  const sources = { makerworld, printables };
+  // A source with enabled:false (Thingiverse without a token) drops out entirely, so it is neither searched
+  // nor a valid id prefix.
+  const sources = Object.fromEntries(Object.entries({ makerworld, thingiverse, printables }).filter(([, src]) => src.enabled !== false));
 
   function locate(id) {
-    const [, source, number] = /^(makerworld|printables):(\d{1,15})$/.exec(String(id)) ?? [];
-    if (!source) throw new Error('Use an id from search_models, e.g. "makerworld:1856231".');
+    const [, source, number] = /^(makerworld|thingiverse|printables):(\d{1,15})$/.exec(String(id)) ?? [];
+    if (!source || !sources[source]) throw new Error('Use an id from search_models, e.g. "makerworld:1856231".');
     return [sources[source], number];
   }
 

@@ -2,9 +2,10 @@
 FROM node:24-bookworm-slim
 
 # ffmpeg reads the RTSPS camera of the P2S, tini reaps helper processes, python3 runs the slicing script,
-# openscad builds models from code, and the libraries below it are what Bambu Studio's AppImage expects from the system.
+# openscad builds models from code, xvfb gives Patchright's Chromium a display (it needs headful to pass the
+# download page), and the libraries below it are what Bambu Studio's AppImage expects from the system.
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends ca-certificates curl ffmpeg tini \
+  && apt-get install -y --no-install-recommends ca-certificates curl ffmpeg tini xvfb \
     python3 python3-numpy python3-pil openscad fonts-dejavu-core \
     libegl1 libgl1 libgstreamer-plugins-base1.0-0 libgtk-3-0 libosmesa6 libwebkit2gtk-4.1-0 \
   && rm -rf /var/lib/apt/lists/*
@@ -29,8 +30,17 @@ COPY scripts ./scripts
 COPY patches ./patches
 RUN npm ci --omit=dev --no-audit --no-fund && npm cache clean --force
 
+# Patchright (a stealth Playwright fork) downloads models whose site shows a human-check before the file,
+# the way the user would by clicking "download" themselves. Installed here, not in package.json, so the
+# stdio server stays slim; the gateway imports it lazily and only when MODEL_BROWSER is on. Its Chromium
+# lives in a world-readable shared path so the unprivileged runtime user can launch it.
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/pw-browsers
+RUN npm install --no-save --no-audit --no-fund patchright@1.64.3 \
+  && node_modules/.bin/patchright install --with-deps chromium \
+  && chmod -R a+rX /opt/pw-browsers
+
 COPY dist ./dist
-COPY docker/gateway.mjs docker/catalog.mjs ./docker/
+COPY docker/gateway.mjs docker/catalog.mjs docker/browser-download.mjs ./docker/
 COPY docker/slicer ./docker/slicer
 
 # Named volumes take their owner from these folders.
@@ -41,4 +51,5 @@ EXPOSE 3000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s \
   CMD ["node", "-e", "fetch('http://127.0.0.1:3000/healthz').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
 ENTRYPOINT ["tini", "--"]
-CMD ["node", "docker/gateway.mjs"]
+# xvfb-run gives Chromium a display; with MODEL_BROWSER off, Xvfb just idles and costs nothing.
+CMD ["xvfb-run", "-a", "node", "docker/gateway.mjs"]

@@ -67,3 +67,35 @@ test("Printables points to the browser, and ids are checked", async () => {
   await assert.rejects(catalog.download({ id: "printables:3" }, 9), /only in a browser/);
   for (const id of ["makerworld:../x", "makerworld:", "file:1", undefined]) await assert.rejects(catalog.details({ id }), /Use an id/);
 });
+
+test("Thingiverse appears only with a token, searches via its API and lists only model files", async () => {
+  const { fetch, calls } = web({
+    "search/hook": { hits: [{ id: 5, name: "Hook", creator: { name: "A" }, public_url: "https://www.thingiverse.com/thing:5", preview_image: "https://img" }] },
+    "things/5/files": [{ id: 9, name: "hook.stl", size: 1234 }, { id: 8, name: "readme.txt", size: 10 }],
+    "things/5": { name: "Hook", creator: { name: "A" }, public_url: "https://www.thingiverse.com/thing:5", like_count: 3, description: "A <b>hook</b>" },
+  });
+  await assert.rejects(createCatalog({ fetch }).search({ query: "hook", source: "thingiverse" }), /Unknown source/);
+  const cat = createCatalog({ fetch, thingiverseToken: "t" });
+  const results = JSON.parse((await cat.search({ query: "hook", source: "thingiverse" })).content[0].text).results;
+  assert.deepEqual(results.map((r) => r.id), ["thingiverse:5"]);
+  assert.ok(calls.every((c) => JSON.stringify(c.headers).includes("Bearer t")), "every Thingiverse call is authorized");
+  const det = JSON.parse((await cat.details({ id: "thingiverse:5" })).content[0].text);
+  assert.deepEqual([det.description, det.files.map((f) => f.file_id)], ["A hook", ["9"]]);
+});
+
+test("Thingiverse downloads go through the browser, mapping the file id to its name", async () => {
+  const { fetch } = web({ "things/5/files": [{ id: 9, name: "hook.stl", size: 1234 }, { id: 8, name: "readme.txt" }] });
+  const seen = [];
+  const browserDownload = async (args) => { seen.push(args); return { name: args.filename ?? "first.stl", data: Buffer.from("STL") }; };
+  const cat = createCatalog({ fetch, thingiverseToken: "t", browserDownload });
+  const got = await cat.download({ id: "thingiverse:5", file_id: "9" }, 100);
+  assert.deepEqual([got.name, got.data.toString()], ["hook.stl", "STL"]);
+  assert.deepEqual(seen[0], { source: "thingiverse", rawId: "5", filename: "hook.stl", maxBytes: 100 });
+  await assert.rejects(cat.download({ id: "thingiverse:5", file_id: "77" }, 100), /no file 77/);
+  await assert.rejects(createCatalog({ fetch, thingiverseToken: "t" }).download({ id: "thingiverse:5" }, 9), /MODEL_BROWSER/);
+});
+
+test("with the browser on, Printables is tried through it and surfaces the challenge", async () => {
+  const cat = createCatalog({ fetch: async () => { throw new Error("no http"); }, browserDownload: async ({ source }) => { throw new Error(`${source} is showing a human-verification challenge`); } });
+  await assert.rejects(cat.download({ id: "printables:3" }, 9), /printables is showing a human-verification challenge/);
+});

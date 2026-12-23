@@ -94,11 +94,14 @@ Mit `ALLOW_PRINT=false` entfallen Modellsuche, Hochladen, Slicen und Drucken.
 | Seite | Suchen und ansehen | Herunterladen |
 |---|---|---|
 | MakerWorld | immer | mit `MAKERWORLD_TOKEN` |
-| Printables | immer | nur selbst im Browser, dort sperrt ein Bot-Schutz |
-
-Thingiverse fehlt, weil dessen Bot-Schutz zeitweise auch die offizielle Schnittstelle sperrt.
+| Thingiverse | mit `THINGIVERSE_TOKEN` | mit `MODEL_BROWSER=1` |
+| Printables | immer | mit `MODEL_BROWSER=1` (meist gesperrt), sonst selbst im Browser |
 
 `MAKERWORLD_TOKEN` ist der Wert des Cookies `token` von `makerworld.com`: im Browser anmelden, Entwicklertools öffnen, unter Application bzw. Speicher → Cookies kopieren. Es ist so viel wert wie ein Passwort und läuft nach einigen Monaten ab. Es bleibt im Gateway, Claude und der Slicer sehen es nicht. MakerWorld bietet dafür keine offizielle Schnittstelle, sie kann sich also jederzeit ändern.
+
+`THINGIVERSE_TOKEN` ist ein App-Token von <https://www.thingiverse.com/apps/create> (eine App anlegen, den „App Token" kopieren) und reicht für Suche und Detailansicht.
+
+`MODEL_BROWSER=1` schaltet das mitgelieferte Chromium (Patchright) ein. Damit lädt `download_model` Dateien, die hinter einer „Bist du ein Mensch?"-Prüfung liegen — so, wie man sie selbst mit einem Klick herunterladen würde. Es ist für den eigenen, von mir angestoßenen Gebrauch gedacht, nicht zum Abgrasen ganzer Seiten. Thingiverse lädt damit zuverlässig (Gast-Download, bei Bedarf einmalig im Profil anmelden), Printables meist nicht — dort bleibt es beim Download im eigenen Browser. Das Chromium vergrößert das Image um einige hundert MB; ohne `MODEL_BROWSER` bleibt es ungenutzt. Das Browserprofil (eine etwaige Anmeldung) liegt im `state`-Volume und übersteht Neustarts.
 
 ## Gut zu wissen
 

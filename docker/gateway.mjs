@@ -22,6 +22,7 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { createCatalog } from "./catalog.mjs";
+import { createBrowserDownloads } from "./browser-download.mjs";
 
 const env = (name) => process.env[name]?.trim() || undefined;
 function required(name) {
@@ -47,7 +48,12 @@ const PYTHON = env("PYTHON") ?? "python3";
 const OPENSCAD = env("OPENSCAD") ?? "openscad";
 const MAX_MODEL_BYTES = 50 * 1024 * 1024;
 const MAX_DOWNLOAD_BYTES = 200 * 1024 * 1024;
-const catalog = createCatalog({ makerworldToken: env("MAKERWORLD_TOKEN") });
+const browserDownloads = enabled("MODEL_BROWSER") ? createBrowserDownloads({ profileDir: env("MODEL_BROWSER_PROFILE") }) : undefined;
+const catalog = createCatalog({
+  makerworldToken: env("MAKERWORLD_TOKEN"),
+  thingiverseToken: env("THINGIVERSE_TOKEN"),
+  browserDownload: browserDownloads ? (args) => browserDownloads.download(args) : undefined,
+});
 const MAX_UPLOADS_BYTES = 1024 * 1024 * 1024;
 const PORT = Number(env("PORT") ?? 3000);
 const HOST = env("HOST") ?? "0.0.0.0";
@@ -93,12 +99,12 @@ const OWN_TOOLS = !ALLOW_PRINT ? [] : [
   },
   {
     name: "search_models",
-    description: "Search printable 3D models on MakerWorld and Printables, with pictures. English keywords find most. MakerWorld models usually come as 3MF with tuned settings.",
+    description: `Search printable 3D models on MakerWorld${env("THINGIVERSE_TOKEN") ? ", Thingiverse" : ""} and Printables, with pictures. English keywords find most. MakerWorld models usually come as 3MF with tuned settings.`,
     inputSchema: {
       type: "object", additionalProperties: false, required: ["query"],
       properties: {
         query: { type: "string" },
-        source: { type: "string", enum: ["makerworld", "printables"], description: "Search only here. Default: everywhere." },
+        source: { type: "string", enum: ["makerworld", ...(env("THINGIVERSE_TOKEN") ? ["thingiverse"] : []), "printables"], description: "Search only here. Default: everywhere." },
         limit: { type: "integer", minimum: 1, maximum: 20, description: "Number of results, default 8." },
       },
     },
@@ -112,7 +118,7 @@ const OWN_TOOLS = !ALLOW_PRINT ? [] : [
   },
   {
     name: "download_model",
-    description: "Download a model file straight to the server, into uploads/, ready for slice_model. Works for MakerWorld; Printables files must be downloaded by the user in a browser.",
+    description: "Download a model file straight to the server, into uploads/, ready for slice_model. Works for MakerWorld, and for Thingiverse when MODEL_BROWSER is on. Printables is usually blocked by a human check; then download it yourself.",
     inputSchema: {
       type: "object", additionalProperties: false, required: ["id"],
       properties: { id: { type: "string" }, file_id: { type: "string", description: "From get_model. Default: the designer's default profile." } },

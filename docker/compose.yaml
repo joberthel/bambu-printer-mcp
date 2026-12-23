@@ -20,6 +20,11 @@ services:
       ALLOWED_EMAILS: ${ALLOWED_EMAILS:-}
       ALLOW_PRINT: ${ALLOW_PRINT:-false}
       MAKERWORLD_TOKEN: ${MAKERWORLD_TOKEN:-}
+      THINGIVERSE_TOKEN: ${THINGIVERSE_TOKEN:-}
+      # MODEL_BROWSER=1 lets download_model fetch files that sit behind a human-check (Thingiverse always,
+      # Printables best-effort) via the bundled Patchright Chromium. Off by default. The browser profile is
+      # kept in the "state" volume so a one-time sign-in survives restarts.
+      MODEL_BROWSER: ${MODEL_BROWSER:-}
       TZ: ${TZ:-Europe/Berlin}
     volumes:
       - ${MODELS_PATH:-./models}:/models:ro
