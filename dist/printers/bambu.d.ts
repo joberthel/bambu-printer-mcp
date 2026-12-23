@@ -154,7 +154,7 @@ export declare class BambuImplementation {
      */
     /** At the existing send-authorization boundary: record evidence even if the reply/helper is lost. */
     recordFlightDispatch(host: string, serial: string, remotePath: string, requirements: PrinterStateRequirements, file: CheckedFile): void;
-    recordCheckedJob(host: string, serial: string, remotePath: string, requirements: PrinterStateRequirements, file: CheckedFile, uploadedHere?: boolean): void;
+    recordCheckedJob(host: string, serial: string, remotePath: string, requirements: PrinterStateRequirements, file: CheckedFile, uploadedHere?: boolean, byteLength?: number): void;
     /** Feed one merged report to the resume record (internal; the client store calls it for every report). */
     observeReport(host: string, serial: string, raw: Record<string, any> | undefined): void;
     private validateLoadedGcodeState;
@@ -202,6 +202,8 @@ export declare class BambuImplementation {
      * that can be read decides; a mismatch is reported as changed.
      */
     private rereadJob;
+    private internalUpload;
+    private internalFiles;
     /** SHA-256 of a printer file, streamed from an FTPS download into a private directory. */
     private remoteSha256;
     clearHmsErrors(host: string, serial: string, token: string, dispatch?: (assertActive: () => void, beforeDispatch: () => Promise<void>) => Promise<any>): Promise<any>;

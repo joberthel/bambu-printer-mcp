@@ -41,6 +41,7 @@ native/*.dSYM/
 !/CLAUDE.md
 !/.claude/agents.md
 !/README.md
+!/docker/README.md
 !/CHANGELOG.md
 !/CONTRIBUTORS.md
 !/docs/SLICING.md
@@ -55,3 +56,7 @@ native/*.dSYM/
 # Python bytecode from running the CAD engine's scripts
 __pycache__/
 *.pyc
+
+# Self-hosting: the user's model files
+/docker/models/*
+!/docker/models/.gitkeep

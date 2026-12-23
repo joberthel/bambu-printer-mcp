@@ -1,0 +1,51 @@
+name: bambu-mcp
+
+services:
+  gateway:
+    platform: linux/amd64
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    restart: unless-stopped
+    # No "ports:" on purpose: only cloudflared reaches the gateway.
+    environment:
+      PRINTER_HOST: ${PRINTER_HOST:?set in .env}
+      BAMBU_SERIAL: ${BAMBU_SERIAL:?set in .env}
+      BAMBU_TOKEN: ${BAMBU_TOKEN:?set in .env}
+      BAMBU_MODEL: ${BAMBU_MODEL:-p2s}
+      BED_TYPE: ${BED_TYPE:-textured_plate}
+      BAMBU_P2S_STORAGE: ${BAMBU_P2S_STORAGE:-internal}
+      CF_ACCESS_TEAM_DOMAIN: ${CF_ACCESS_TEAM_DOMAIN:?set in .env}
+      CF_ACCESS_AUD: ${CF_ACCESS_AUD:?set in .env}
+      ALLOWED_EMAILS: ${ALLOWED_EMAILS:-}
+      ALLOW_PRINT: ${ALLOW_PRINT:-false}
+      TZ: ${TZ:-Europe/Berlin}
+    volumes:
+      - ${MODELS_PATH:-./models}:/models:ro
+      - sliced:/sliced
+      # Keeps the server's record of started jobs, which resume_print needs.
+      - state:/home/node
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+
+  cloudflared:
+    image: cloudflare/cloudflared:2026.12.2
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${TUNNEL_TOKEN:?set in .env}
+    depends_on:
+      gateway:
+        condition: service_healthy
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  state:
+  sliced:

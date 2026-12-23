@@ -35,6 +35,7 @@ import { directPrintOptionReport, resolveStudioPrintOptions, usedNozzleCount, ty
 import { Client as FTPClient, type FileInfo } from "basic-ftp";
 import { pinProxiedFtps } from "./ftp-proxy.js";
 import { uploadBytes } from "./ftp-upload.js";
+import { INTERNAL_STORAGE_URL, listInternalStorage, uploadToInternalStorage } from "./internal-storage.js";
 import { mergeBambuReport } from "./report-merge.js";
 import * as mqtt from "mqtt";
 import {
@@ -715,6 +716,8 @@ export type CheckedFile = {
  */
 type CheckedJob = CheckedFile & {
   remotePath: string;
+  /** Size of a job on internal storage, which can be listed but not read back. */
+  byteLength?: number;
   requirements: PrinterStateRequirements;
   seenRunning: boolean;
   /** This server uploaded the bytes to remotePath over FTPS, so a failed re-read refuses the resume. */
@@ -961,10 +964,10 @@ export class BambuImplementation {
     this.flightRecords.begin(flightKey(host,serial),{sha256:file.sha256,jobName:remotePath,mapping:requirements.amsMapping,materials:file.materials,plate:file.plate,expected:file.expected});
   }
 
-  recordCheckedJob(host: string, serial: string, remotePath: string, requirements: PrinterStateRequirements, file: CheckedFile, uploadedHere = true): void {
+  recordCheckedJob(host: string, serial: string, remotePath: string, requirements: PrinterStateRequirements, file: CheckedFile, uploadedHere = true, byteLength?: number): void {
     if (!/^[a-f0-9]{64}$/.test(file?.sha256 ?? "")) throw new Error("A started job needs the SHA-256 of its inspected bytes.");
     this.checkedJobs.set(`${host}\n${serial}`, {
-      ...structuredClone(file), remotePath, requirements: structuredClone(requirements), seenRunning: false, uploadedHere,
+      ...structuredClone(file), remotePath, requirements: structuredClone(requirements), seenRunning: false, uploadedHere, ...(byteLength !== undefined ? { byteLength } : {}),
     });
     if(!this.flightRecords.accept(flightKey(host,serial),remotePath)){
       this.recordFlightDispatch(host,serial,remotePath,requirements,file);
@@ -1265,9 +1268,13 @@ export class BambuImplementation {
     const usesH2ProjectFile = isH2 || isP2S || rack;
     if (rack && (options.useAMS === false || (!options.amsMapping?.length && !options.amsSlots?.length)))
       throw new Error("H3C printing requires an explicit AMS-3H mapping.");
-    const remoteProjectPath = isH2 || isA1 || rack ? remoteFileName : `cache/${remoteFileName}`;
+    // Fork: BAMBU_P2S_STORAGE=internal prints from the P2S's internal storage, so no USB stick is needed.
+    const internalStorage = isP2S && process.env.BAMBU_P2S_STORAGE?.trim().toLowerCase() === "internal";
+    if (internalStorage) remoteFileName = remoteFileName.replace(/\.gcode\.3mf$/i, ".3mf");
+    const remoteProjectPath = internalStorage ? `${INTERNAL_STORAGE_URL}${remoteFileName}`
+      : isH2 || isA1 || rack ? remoteFileName : `cache/${remoteFileName}`;
     const remoteUploadPath = `/${remoteProjectPath}`;
-    const projectUrl = rack ? `ftp://${remoteProjectPath}` : usesH2ProjectFile
+    const projectUrl = internalStorage ? remoteProjectPath : rack ? `ftp://${remoteProjectPath}` : usesH2ProjectFile
       ? `ftp:///${remoteProjectPath}`
       : `file:///sdcard/${remoteProjectPath}`;
 
@@ -1425,7 +1432,9 @@ export class BambuImplementation {
     assertActive();
     options.signal?.throwIfAborted();
     try {
-      await this.ftpUpload(host, token, options.filePath, remoteUploadPath, options.onUploadProgress);
+      if (internalStorage) {
+        await this.internalUpload(host, token, remoteFileName, options.filePath, options.onUploadProgress, options.signal);
+      } else await this.ftpUpload(host, token, options.filePath, remoteUploadPath, options.onUploadProgress);
     } catch (error) {
       // Nothing has been sent to the printer but (part of) a file, so the print certainly did not start.
       throw new PrinterRefusal("printer-upload-failed", `The print file did not reach the printer (${error instanceof Error ? error.message : String(error)}). No print was started.${ftpsRefusalHint(error, model)}`);
@@ -1471,8 +1480,9 @@ export class BambuImplementation {
           command: "project_file",
           param: projectMetadata.plateInternalPath,
           url: projectUrl,
-          file: remoteFileName,
-          md5,
+          // The internal-storage command that is known to print on a P2S leaves both fields empty.
+          file: internalStorage ? "" : remoteFileName,
+          md5: internalStorage ? "" : md5,
           bed_type: options.bedType || "auto",
           timelapse: rack ? Boolean(options.timelapse) : b(options.timelapse),
           bed_leveling: b(studio.task_bed_leveling),
@@ -1529,7 +1539,7 @@ export class BambuImplementation {
     this.recordFlightDispatch(host,serial,remoteProjectPath,requirements,resumeFile);
     markPrintCommandSent();
     try { await printer.publish(projectFileCmd); } catch (error) { watcher.dispose(); throw error; }
-    this.recordCheckedJob(host, serial, remoteProjectPath, requirements, resumeFile);
+    this.recordCheckedJob(host, serial, remoteProjectPath, requirements, resumeFile, true, internalStorage ? (await fs.stat(options.filePath)).size : undefined);
     await new Promise((resolve) => setTimeout(resolve, 300));
     const dispatch = await watcher.settled();
 
@@ -1683,15 +1693,16 @@ export class BambuImplementation {
         throw new Error(`Could not re-read ${jobName} from the printer over FTPS to confirm it is the inspected file (${unread}). Nothing was sent; resume it at the printer.`);
       }
       const bytesVerified = "verified" in reread;
+      const matched = bytesVerified || "listed" in reread;
       assertActive();
       await this.confirmHardwareAction(
         `Resume ${jobName} on ${checked.model.toUpperCase()} (${serial})? It reheats to its targets (peak nozzle ${checked.maxNozzleTemperature}°C, ` +
         `bed ${checked.maxBedTemperature}°C, chamber ${checked.maxChamberTemperature}°C) and moves. Materials: ${checked.materials.length ? checked.materials.join(", ") : "none declared"}. ` +
-        `File SHA-256: ${checked.sha256}${"verified" in reread ? ` (re-read from the printer${reread.verified === checked.remotePath ? "" : ` as its extracted plate ${reread.verified}`})` : ` (Bambu's plug-in placed the file, and it could not be re-read over FTPS: ${unread}; matched by its unique name)`}. ` +
+        `File SHA-256: ${checked.sha256}${"verified" in reread ? ` (re-read from the printer${reread.verified === checked.remotePath ? "" : ` as its extracted plate ${reread.verified}`})` : "listed" in reread ? " (internal storage: matched by its unique name and size)" : ` (Bambu's plug-in placed the file, and it could not be re-read over FTPS: ${unread}; matched by its unique name)`}. ` +
         "Confirm the nozzle path is clear and the filament is still loaded.",
         false,
         // A resume whose bytes were checked does not ask; an unverified file always needs a person.
-        bytesVerified ? undefined : "The printer's copy of this file could not be re-read, so this resume always needs a person to accept it."
+        matched ? undefined : "The printer's copy of this file could not be re-read, so this resume always needs a person to accept it."
       );
       // The job may have been resumed, stopped or replaced at the printer while the prompt was open.
       await pausedJob();
@@ -1715,7 +1726,17 @@ export class BambuImplementation {
    * G-code the printer extracted from the project to print it. The first file
    * that can be read decides; a mismatch is reported as changed.
    */
-  private async rereadJob(host: string, token: string, checked: CheckedJob): Promise<{ verified: string } | { changed: string } | { unread: string }> {
+  private async rereadJob(host: string, token: string, checked: CheckedJob): Promise<{ verified: string } | { changed: string } | { unread: string } | { listed: string }> {
+    if (checked.remotePath.startsWith(INTERNAL_STORAGE_URL)) {
+      // The P2S does not send internal files back. The name holds a random UUID and the printer checked the
+      // upload's MD5, so the same name with the same size is the strongest evidence available.
+      const name = checked.remotePath.slice(INTERNAL_STORAGE_URL.length);
+      try {
+        const file = (await this.internalFiles(host, token)).find(entry => entry.name === name);
+        if (!file) return { unread: `${name} is not listed on internal storage` };
+        return checked.byteLength !== undefined && file.size === checked.byteLength ? { listed: name } : { changed: name };
+      } catch (error) { return { unread: (error as Error).message }; }
+    }
     const candidates = [{ remote: checked.remotePath, sha256: checked.sha256 }];
     if (checked.plate) candidates.push({ remote: extractedPlatePath(checked.remotePath, checked.plate.index), sha256: checked.plate.sha256 });
     const failures: string[] = [];
@@ -1726,6 +1747,16 @@ export class BambuImplementation {
       return sha256 === candidate.sha256 ? { verified: candidate.remote } : { changed: candidate.remote };
     }
     return { unread: failures.join("; ") };
+  }
+
+  private async internalUpload(host: string, token: string, name: string, localPath: string, onProgress?: (sent: number, total: number) => void, signal?: AbortSignal): Promise<void> {
+    assertBambuToken(token);
+    await uploadToInternalStorage(host, token, name, await fs.readFile(localPath), { onProgress, signal });
+  }
+
+  private async internalFiles(host: string, token: string) {
+    assertBambuToken(token);
+    return listInternalStorage(host, token);
   }
 
   /** SHA-256 of a printer file, streamed from an FTPS download into a private directory. */

@@ -1162,6 +1162,44 @@ test("P2S pre-sliced .gcode.3mf uses H2-style project_file from /cache instead o
   ]);
 });
 
+test("BAMBU_P2S_STORAGE=internal prints from brtc://emmc without FTPS, for the P2S only", async (t) => {
+  process.env.BAMBU_P2S_STORAGE = "internal";
+  t.after(() => { delete process.env.BAMBU_P2S_STORAGE; });
+  const file = await writeSliced3mfFixture({ name: "p2s-internal", bambuModel: "p2s", plateFilamentIds: [1] });
+  t.after(() => fs.rmSync(file, { force: true }));
+  const bambu = new BambuImplementation(async () => { throw new Error("must not ask"); });
+  stubFreshSafetyStatus(bambu, "p2s");
+  const published = [];
+  let uploaded;
+  bambu.ftpUpload = async () => { throw new Error("FTPS must not be used"); };
+  bambu.internalUpload = async (_host, _token, name) => { uploaded = name; };
+  bambu.getPrinter = async () => ({ publish: async (payload) => { published.push(payload); } });
+  const result = await bambu.print3mf("127.0.0.1", "TESTSERIAL00000", "TEST_TOKEN", {
+    projectName: "p2s-internal", filePath: file, bambuModel: "p2s", plateIndex: 0, useAMS: true, amsSlots: [1], bedType: "supertack_plate",
+  });
+  assert.equal(result.remoteProjectPath, `brtc://emmc/${uploaded}`);
+  assert.match(uploaded, /^checked-.*[^e]\.3mf$/);
+  assert.equal(published.length, 1);
+  assert.equal(published[0].print.url, `brtc://emmc/${uploaded}`);
+  assert.equal(published[0].print.file, "");
+  assert.equal(published[0].print.md5, "");
+  assert.deepEqual(published[0].print.ams_mapping, [-1, 1, -1, -1]);
+
+  const job = { remotePath: `brtc://emmc/${uploaded}`, byteLength: fs.statSync(file).size };
+  bambu.internalFiles = async () => [{ name: uploaded, path: "", size: job.byteLength }];
+  assert.deepEqual(await bambu.rereadJob("h", "t", job), { listed: uploaded });
+  bambu.internalFiles = async () => [{ name: uploaded, path: "", size: 1 }];
+  assert.deepEqual(await bambu.rereadJob("h", "t", job), { changed: uploaded });
+  bambu.internalFiles = async () => [];
+  assert.ok("unread" in await bambu.rereadJob("h", "t", job));
+
+  bambu.internalUpload = async () => { throw new Error("no space"); };
+  await assert.rejects(bambu.print3mf("127.0.0.1", "TESTSERIAL00000", "TEST_TOKEN", {
+    projectName: "x", filePath: file, bambuModel: "p2s", plateIndex: 0, useAMS: true, amsSlots: [1], bedType: "supertack_plate",
+  }), /did not reach the printer \(no space\)\. No print was started/);
+  assert.equal(published.length, 1);
+});
+
 test("P2S serial prefix does not replace an explicit print model", async () => {
   await assert.rejects(captureP2SPrint({ serial: "22E00TEST000000" }), /model.*required|provide.*model|explicit.*model/i);
 });
