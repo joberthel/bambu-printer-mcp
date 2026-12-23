@@ -2,10 +2,10 @@
 FROM node:24-bookworm-slim
 
 # ffmpeg reads the RTSPS camera of the P2S, tini reaps helper processes, python3 runs the slicing script,
-# and the libraries below it are what Bambu Studio's AppImage expects from the system.
+# openscad builds models from code, and the libraries below it are what Bambu Studio's AppImage expects from the system.
 RUN apt-get update \
   && apt-get install -y --no-install-recommends ca-certificates curl ffmpeg tini \
-    python3 python3-numpy python3-pil \
+    python3 python3-numpy python3-pil openscad fonts-dejavu-core \
     libegl1 libgl1 libgstreamer-plugins-base1.0-0 libgtk-3-0 libosmesa6 libwebkit2gtk-4.1-0 \
   && rm -rf /var/lib/apt/lists/*
 
@@ -34,7 +34,7 @@ COPY docker/gateway.mjs ./docker/gateway.mjs
 COPY docker/slicer ./docker/slicer
 
 # Named volumes take their owner from these folders.
-RUN mkdir -p /models /sliced && chown node:node /sliced
+RUN mkdir -p /models /uploads /sliced && chown node:node /uploads /sliced
 
 USER node
 EXPOSE 3000

@@ -22,6 +22,7 @@ services:
       TZ: ${TZ:-Europe/Berlin}
     volumes:
       - ${MODELS_PATH:-./models}:/models:ro
+      - uploads:/uploads
       - sliced:/sliced
       # Keeps the server's record of started jobs, which resume_print needs.
       - state:/home/node
@@ -48,4 +49,5 @@ services:
 
 volumes:
   state:
+  uploads:
   sliced:

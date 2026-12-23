@@ -8,10 +8,13 @@
 //   accepted: a caller could otherwise send the printer's access code to another machine.
 // - HTTP is stateless, while one long-lived MCP process keeps the printer connection and resume state.
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { gunzipSync } from "node:zlib";
 import { createRemoteJWKSet, jwtVerify } from "jose";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
@@ -35,10 +38,14 @@ const AUDIENCE = required("CF_ACCESS_AUD");
 const ALLOWED_EMAILS = new Set((env("ALLOWED_EMAILS") ?? "").split(",").map((e) => e.trim().toLowerCase()).filter(Boolean));
 const ALLOW_PRINT = enabled("ALLOW_PRINT");
 const MODEL = required("BAMBU_MODEL");
-// Folder names a caller sees, and where they are. Models are the user's files; sliced files come from slice_model.
-const FOLDERS = { models: path.resolve(env("MODELS_DIR") ?? "/models"), sliced: path.resolve(env("SLICED_DIR") ?? "/sliced") };
+// Folder names a caller sees, and where they are. Models are the user's files, uploads come from
+// upload_model and create_model; sliced files come from slice_model.
+const FOLDERS = { models: path.resolve(env("MODELS_DIR") ?? "/models"), uploads: path.resolve(env("UPLOADS_DIR") ?? "/uploads"), sliced: path.resolve(env("SLICED_DIR") ?? "/sliced") };
 const SLICER = env("SLICER_SCRIPT") ?? fileURLToPath(new URL("./slicer/slice.py", import.meta.url));
 const PYTHON = env("PYTHON") ?? "python3";
+const OPENSCAD = env("OPENSCAD") ?? "openscad";
+const MAX_MODEL_BYTES = 50 * 1024 * 1024;
+const MAX_UPLOADS_BYTES = 1024 * 1024 * 1024;
 const PORT = Number(env("PORT") ?? 3000);
 const HOST = env("HOST") ?? "0.0.0.0";
 const SERVER_ENTRY = env("MCP_SERVER_ENTRY") ?? fileURLToPath(new URL("../dist/index.js", import.meta.url));
@@ -77,9 +84,37 @@ const settingsSchema = (description) => ({
 const OWN_TOOLS = !ALLOW_PRINT ? [] : [
   {
     name: "list_models",
-    description: "List the files on the server: models/ holds the user's STL and 3MF files, sliced/ the results of slice_model.",
+    description: "List the files on the server: models/ holds the user's STL and 3MF files, uploads/ what create_model and upload_model stored, sliced/ the results of slice_model.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
     annotations: { readOnlyHint: true },
+  },
+  {
+    name: "create_model",
+    description: "Create an STL on the server from OpenSCAD code. The best way to get your own design here: send the parametric source instead of mesh data. Units are millimetres, flat side on z=0. Use $fn for smooth curves. include, use, import and surface are not available. Returns the outer dimensions and compiler messages.",
+    inputSchema: {
+      type: "object", additionalProperties: false, required: ["name", "code"],
+      properties: {
+        name: { type: "string", description: "New file name, e.g. \"plug_v2.stl\". Existing files are not replaced." },
+        code: { type: "string", maxLength: 200000, description: "OpenSCAD source." },
+      },
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false },
+  },
+  {
+    name: "upload_model",
+    description: "Store an existing STL or 3MF file on the server. Meant for small files, because the content passes through the conversation: gzip it first, send base64, and split it into parts of at most 500000 characters. For your own designs prefer create_model.",
+    inputSchema: {
+      type: "object", additionalProperties: false, required: ["name", "data", "sha256"],
+      properties: {
+        name: { type: "string", description: "New file name ending in .stl or .3mf. Existing files are not replaced." },
+        data: { type: "string", maxLength: 700000, description: "Base64 of the (gzipped) file, or of this part of it." },
+        sha256: { type: "string", pattern: "^[0-9a-fA-F]{64}$", description: "SHA-256 of the original, uncompressed file." },
+        gzip: { type: "boolean", description: "The file was compressed with gzip before encoding." },
+        part: { type: "integer", minimum: 1, maximum: 100, description: "Number of this part, default 1. Send parts in order." },
+        parts: { type: "integer", minimum: 1, maximum: 100, description: "Number of parts, default 1." },
+      },
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false },
   },
   {
     name: "list_slice_settings",
@@ -119,7 +154,8 @@ const OWN_TOOLS = !ALLOW_PRINT ? [] : [
 
 const INSTRUCTIONS = `Remote access to one Bambu Lab ${MODEL} printer.
 Nobody may be standing next to the printer. Before cancelling, ask the user to confirm.
-${ALLOW_PRINT ? `To print: list_models, get_printer_status for the loaded AMS trays, slice_model, then look at the preview and the support check:
+${ALLOW_PRINT ? `To bring in a model: create_model for your own designs (OpenSCAD code), upload_model for small existing files.
+To print: list_models, get_printer_status for the loaded AMS trays, slice_model, then look at the preview and the support check:
 a wall or lip that starts in mid-air needs supports or another orientation. Then look at camera_snapshot to check that the
 bed is empty. Show the user preview, file, trays, time and weight and wait for their explicit OK before print_3mf. Pass
 the plate_index and ams_mapping that slice_model returned. After the start, check the first layer with camera_snapshot.` : "Starting prints is disabled on this server; monitoring, pause, resume and cancel are available."}`;
@@ -192,36 +228,46 @@ async function resolveModel(name, extensions = /\.3mf$/i) {
 
 // ---- slicing ----
 
-/** The slicer handles files from the internet, so it gets no access code and no tokens. */
-function runSlicer(request, signal) {
+/** Runs a helper on untrusted input: it gets no access code and no tokens, and dies with its children. */
+function runHelper(command, args, { input = "", signal, timeoutMs = CALL_TIMEOUT_MS } = {}) {
   return new Promise((resolve, reject) => {
     const childEnv = Object.fromEntries(["PATH", "HOME", "LANG", "TMPDIR", "BAMBU_STUDIO_DIR"].filter((n) => env(n)).map((n) => [n, env(n)]));
-    const child = spawn(PYTHON, [SLICER], { env: childEnv, stdio: ["pipe", "pipe", "pipe"], detached: true });
+    const child = spawn(command, args, { env: childEnv, stdio: ["pipe", "pipe", "pipe"], detached: true });
     const stop = () => { try { process.kill(-child.pid, "SIGKILL"); } catch { /* already gone */ } };
-    let out = "", log = "";
+    let out = "", log = "", late = false;
+    const timer = setTimeout(() => { late = true; stop(); }, timeoutMs);
     child.stdout.on("data", (data) => { out += data; });
     child.stderr.on("data", (data) => { log = (log + data).slice(-4000); });
     child.stdin.on("error", () => {});
-    child.on("error", reject);
+    child.on("error", (error) => { clearTimeout(timer); reject(error); });
     signal?.addEventListener("abort", stop, { once: true });
-    child.on("close", () => {
+    if (signal?.aborted) stop();
+    child.on("close", (code) => {
+      clearTimeout(timer);
       signal?.removeEventListener("abort", stop);
-      if (signal?.aborted) return reject(new Error("Slicing was cancelled."));
-      try {
-        const reply = JSON.parse(out.trim().split("\n").at(-1));
-        if (reply.error) reject(new Error(reply.error));
-        else resolve(reply);
-      } catch {
-        console.error(`[gateway] slicer failed: ${log}`);
-        reject(new Error("The slicer failed unexpectedly. See the gateway log."));
-      }
+      if (signal?.aborted) reject(new Error("Cancelled."));
+      else if (late) reject(new Error("This took too long and was stopped."));
+      else resolve({ code, out, log });
     });
-    child.stdin.end(JSON.stringify(request));
+    child.stdin.end(input);
   });
 }
 
+async function runSlicer(request, signal) {
+  const { out, log } = await runHelper(PYTHON, [SLICER], { input: JSON.stringify(request), signal });
+  let reply;
+  try {
+    reply = JSON.parse(out.trim().split("\n").at(-1));
+  } catch {
+    console.error(`[gateway] slicer failed: ${log}`);
+    throw new Error("The slicer failed unexpectedly. See the gateway log.");
+  }
+  if (reply.error) throw new Error(reply.error);
+  return reply;
+}
+
 let slicing = Promise.resolve();
-/** One slice at a time: Bambu Studio uses all cores and much memory. */
+/** One slice or model at a time: Bambu Studio uses all cores and much memory. */
 function queued(run) {
   const result = slicing.then(run);
   slicing = result.catch(() => {});
@@ -263,9 +309,101 @@ async function sliceModel(args, signal) {
   };
 }
 
+// ---- new models ----
+
+function uploadName(name, extensions) {
+  const text = String(name);
+  if (!extensions.test(text) || !/^[\p{L}\p{N}_][\p{L}\p{N} ._+-]{0,99}$/u.test(text)) {
+    throw new Error("Use a plain file name with letters, digits, spaces and . _ + - and a fitting extension.");
+  }
+  return text;
+}
+
+/** Stores a finished model without ever replacing one. */
+async function storeUpload(name, data) {
+  let used = data.length;
+  for (const entry of await fs.readdir(FOLDERS.uploads)) used += (await fs.stat(path.join(FOLDERS.uploads, entry))).size;
+  if (used > MAX_UPLOADS_BYTES) throw new Error("The uploads folder is full. Ask the user to remove old files from it.");
+  try {
+    await fs.writeFile(path.join(FOLDERS.uploads, name), data, { flag: "wx" });
+  } catch (error) {
+    if (error.code === "EEXIST") throw new Error(`uploads/${name} already exists. Choose another name.`);
+    throw error;
+  }
+  return { file: `uploads/${name}`, bytes: data.length };
+}
+
+function looksLikeModel(name, data) {
+  if (/\.3mf$/i.test(name)) return data.subarray(0, 4).equals(Buffer.from("PK\x03\x04", "latin1"));
+  return (data.length > 84 && data.length === 84 + 50 * data.readUInt32LE(80)) || /^\s*solid[\s\S]*\bfacet\b/.test(data.subarray(0, 1000).toString("latin1"));
+}
+
+const pendingUploads = new Map(); // sha256 -> { name, parts, chunks }
+async function uploadModel(args) {
+  const name = uploadName(args.name, /\.(stl|3mf)$/i);
+  const sha256 = String(args.sha256).toLowerCase();
+  const { part = 1, parts = 1 } = args;
+  if (!/^[0-9a-f]{64}$/.test(sha256)) throw new Error("sha256 must be 64 hex digits.");
+  if (typeof args.data !== "string" || !/^[A-Za-z0-9+/\s]+=*\s*$/.test(args.data)) throw new Error("data must be base64.");
+  if (!Number.isInteger(part) || !Number.isInteger(parts) || part < 1 || part > parts || parts > 100) throw new Error("part must be between 1 and parts.");
+  if (part === 1) {
+    pendingUploads.delete(sha256);
+    if (pendingUploads.size >= 4) pendingUploads.delete(pendingUploads.keys().next().value);
+    pendingUploads.set(sha256, { name, parts, chunks: [] });
+  }
+  const upload = pendingUploads.get(sha256);
+  if (!upload || upload.name !== name || upload.parts !== parts || upload.chunks.length !== part - 1) {
+    throw new Error(`Part ${part} does not fit. ${upload ? `Expected part ${upload.chunks.length + 1} of ${upload.parts} for ${upload.name}.` : "Start again with part 1."}`);
+  }
+  upload.chunks.push(args.data.replace(/\s/g, ""));
+  if (part < parts) return { received: part, of: parts };
+  pendingUploads.delete(sha256);
+  let data = Buffer.concat(upload.chunks.map((chunk) => Buffer.from(chunk, "base64")));
+  if (args.gzip) {
+    try {
+      data = gunzipSync(data, { maxOutputLength: MAX_MODEL_BYTES });
+    } catch {
+      throw new Error("The gzip data is damaged or too large. Send it again from part 1.");
+    }
+  }
+  if (createHash("sha256").update(data).digest("hex") !== sha256) throw new Error("The SHA-256 does not match, so the data was changed on the way. Send it again from part 1, or use create_model.");
+  if (!looksLikeModel(name, data)) throw new Error("The content is not a valid STL or 3MF file.");
+  return storeUpload(name, data);
+}
+
+async function createModel(args, signal) {
+  const name = uploadName(args.name, /\.stl$/i);
+  const code = String(args.code);
+  if (code.length > 200000) throw new Error("The code is too long.");
+  // These read files of the server. The words are refused everywhere, comments included, to keep the check simple.
+  const banned = /\b(include|use|import|surface)\b/.exec(code);
+  if (banned) throw new Error(`The word "${banned[0]}" is not allowed in the code, not even in a comment.`);
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "scad-"));
+  try {
+    const source = path.join(directory, "model.scad");
+    const target = path.join(directory, "model.stl");
+    await fs.writeFile(source, code);
+    const { code: exit, log } = await runHelper(OPENSCAD, ["-o", target, source], { signal, timeoutMs: 5 * 60 * 1000 });
+    const messages = log.split("\n").filter((line) => /^(ERROR|WARNING|ECHO|TRACE)|error|not a valid|empty/i.test(line)).map((line) => line.replaceAll(`${directory}/`, "")).slice(0, 20);
+    const data = exit === 0 ? await fs.readFile(target).catch(() => undefined) : undefined;
+    if (!data || data.length > MAX_MODEL_BYTES) throw new Error(`OpenSCAD made no usable model: ${messages.join(" | ") || log.slice(-500)}`);
+    const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
+    for (const [, ...point] of data.toString("latin1").matchAll(/vertex\s+(\S+)\s+(\S+)\s+(\S+)/g)) {
+      point.forEach((value, i) => { min[i] = Math.min(min[i], Number(value)); max[i] = Math.max(max[i], Number(value)); });
+    }
+    if (!Number.isFinite(min[0])) throw new Error("OpenSCAD made an empty model.");
+    const round = (value) => Math.round(value * 1000) / 1000;
+    return { ...(await storeUpload(name, data)), size_mm: max.map((value, i) => round(value - min[i])), min_mm: min.map(round), max_mm: max.map(round), messages };
+  } finally {
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+}
+
 async function callOwnTool(name, args, signal) {
   const text = (value) => ({ content: [{ type: "text", text: JSON.stringify(value) }] });
   if (name === "slice_model") return sliceModel(args, signal);
+  if (name === "upload_model") return text(await uploadModel(args));
+  if (name === "create_model") return text(await queued(() => createModel(args, signal)));
   if (name === "list_slice_settings") {
     const slot = args.tray === undefined ? undefined : (await loadedTrays())[args.tray];
     if (args.tray !== undefined && !slot) throw new Error(`AMS tray ${args.tray} is empty or unknown.`);

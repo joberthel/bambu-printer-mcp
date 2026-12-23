@@ -65,20 +65,27 @@ Auf claude.ai im Browser unter den Connectors einen eigenen Connector mit `https
 
 ## Benutzung
 
-STL- und 3MF-Dateien in `docker/models/` legen (oder `MODELS_PATH` setzen). Dann zum Beispiel:
+Modelle kommen auf drei Wegen auf den Server:
+
+- **Selbst ablegen:** STL- und 3MF-Dateien in `docker/models/` (oder `MODELS_PATH`).
+- **Von Claude konstruiert:** `create_model` baut aus OpenSCAD-Code eine STL.
+- **Von Claude hochgeladen:** `upload_model` für kleine Dateien, weil der Inhalt durch den Chat läuft.
+
+Zum Beispiel:
 
 > Slice den Halter in schwarzem PETG mit 4 Wänden und 25 % Gyroid und zeig mir die Vorschau.
 
 | Tool | Zweck |
 |---|---|
-| `list_models` | Dateien in `models/` und fertige Slices in `sliced/` |
+| `create_model`, `upload_model` | Modelle erzeugen oder hochladen, landen in `uploads/` |
+| `list_models` | Dateien in `models/`, `uploads/` und fertige Slices in `sliced/` |
 | `list_slice_settings` | Bambu-Studio-Einstellungen und Prozessprofile suchen |
 | `slice_model` | Slicen mit beliebigen Prozess- und Filament-Einstellungen, Drehung, Skalierung. Liefert Zeit, Gewicht, G-Code-Vorschau und Stützprüfung |
 | `inspect_print_file`, `print_3mf` | Prüfen und drucken |
 | `get_printer_status`, `get_printer_filaments`, `camera_snapshot`, `list_printer_files` | Überwachen |
 | `pause_print`, `resume_print`, `cancel_print`, `skip_objects`, `set_light` | Steuern |
 
-Mit `ALLOW_PRINT=false` entfallen Slicen und Drucken.
+Mit `ALLOW_PRINT=false` entfallen Hochladen, Slicen und Drucken.
 
 ## Gut zu wissen
 
@@ -86,5 +93,5 @@ Mit `ALLOW_PRINT=false` entfallen Slicen und Drucken.
 - **Fortsetzen** geht nur bei Drucken, die über dieses Gateway gestartet wurden.
 - **Bestätigungen:** `clear_hms_errors` ist nicht freigegeben. Fehlermeldungen am Drucker selbst quittieren.
 - **Slicen** ist auf den P2S mit 0,4-mm-Düse und die Textured-PEI-Platte ausgelegt. Einstellungen, die G-Code einschleusen oder Programme starten (`*_gcode`, `post_process`), sind gesperrt.
-- **Aktualisieren:** `git pull && docker compose up -d --build`
+- **Aktualisieren:** `git pull && docker compose up -d --build`. Neue Tools sieht Claude erst in einem neuen Chat, notfalls den Connector trennen und neu verbinden.
 - **Zugang sperren:** Policy in Cloudflare entfernen oder `docker compose down`.

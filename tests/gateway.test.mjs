@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import { createServer } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { gzipSync } from "node:zlib";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -25,6 +27,15 @@ async function start(t, { env = {}, entry } = {}) {
   fs.writeFileSync(path.join(models, "part.stl"), "x");
   const sliced = path.join(dir, "sliced");
   fs.mkdirSync(sliced);
+  const uploads = path.join(dir, "uploads");
+  fs.mkdirSync(uploads);
+  // A stand-in for openscad -o target source.
+  const scad = path.join(dir, "openscad");
+  fs.writeFileSync(scad, `#!${process.execPath}
+const fs = require("fs"); const [, , , target, source] = process.argv;
+if (fs.readFileSync(source, "utf8").includes("broken")) { console.error("ERROR: Parser error in file " + source + ", line 1"); process.exit(1); }
+console.error("ECHO: " + Object.keys(process.env).join());
+fs.writeFileSync(target, "solid x\\nfacet normal 0 0 1\\nouter loop\\nvertex 0 0 0\\nvertex 10 0 0\\nvertex 0 5 2.5\\nendloop\\nendfacet\\nendsolid");`, { mode: 0o755 });
   // A stand-in for slice.py: returns its request and environment.
   const slicer = path.join(dir, "slicer.mjs");
   fs.writeFileSync(slicer, `let s = ""; for await (const c of process.stdin) s += c;
@@ -58,7 +69,7 @@ await server.connect(new StdioServerTransport());
     env: {
       PATH: process.env.PATH, HOME: dir, HOST: "127.0.0.1", PORT: String(port), BAMBU_MODEL: "p2s", BAMBU_TOKEN: "printer-code",
       CF_ACCESS_TEAM_DOMAIN: TEAM, CF_ACCESS_AUD: AUD, ACCESS_CERTS_URL: `http://127.0.0.1:${certs.address().port}/`,
-      MODELS_DIR: models, SLICED_DIR: sliced, PYTHON: process.execPath, SLICER_SCRIPT: slicer, MCP_SERVER_ENTRY: entry ?? fake, ...env,
+      MODELS_DIR: models, SLICED_DIR: sliced, UPLOADS_DIR: uploads, OPENSCAD: scad, PYTHON: process.execPath, SLICER_SCRIPT: slicer, MCP_SERVER_ENTRY: entry ?? fake, ...env,
     },
     stdio: ["ignore", "ignore", "pipe"],
   });
@@ -88,7 +99,7 @@ await server.connect(new StdioServerTransport());
     t.after(() => client.close());
     return client;
   };
-  return { base, token, post, connect, models, sliced };
+  return { base, token, post, connect, models, sliced, uploads };
 }
 
 test("gateway rejects missing, foreign, expired and wrongly addressed tokens", async (t) => {
@@ -111,7 +122,7 @@ test("gateway does not start without Access configuration", async () => {
 test("printing is hidden and refused unless ALLOW_PRINT is set", async (t) => {
   const client = await (await start(t)).connect();
   assert.deepEqual((await client.listTools()).tools.map((tool) => tool.name).sort(), ["camera_snapshot", "get_printer_status"]);
-  for (const name of ["print_3mf", "list_models", "slice_model", "list_slice_settings", "cad_run", "delete_printer_file"]) {
+  for (const name of ["print_3mf", "list_models", "slice_model", "create_model", "upload_model", "list_slice_settings", "cad_run", "delete_printer_file"]) {
     assert.equal((await client.callTool({ name, arguments: {} })).isError, true, name);
   }
 });
@@ -167,4 +178,45 @@ test("slice_model passes checked files, AMS trays and settings on, and hides sec
   assert.equal((await slice({ files: ["models/part.stl"], trays: [2], output: "/etc/x" })).isError, true);
   const settings = JSON.parse((await client.callTool({ name: "list_slice_settings", arguments: { query: "fan", tray: 2 } })).content[0].text);
   assert.equal(settings.request.filament_id, "GFG03");
+});
+
+test("upload_model joins parts, checks the hash and content, and never replaces a file", async (t) => {
+  const g = await start(t, { env: { ALLOW_PRINT: "true" } });
+  const client = await g.connect();
+  const stl = Buffer.alloc(84 + 50 * 40, 7);
+  stl.writeUInt32LE(40, 80);
+  const sha256 = createHash("sha256").update(stl).digest("hex");
+  const packed = gzipSync(stl).toString("base64");
+  const call = async (args) => { const r = await client.callTool({ name: "upload_model", arguments: args }); return r.isError ? r.content[0].text : JSON.parse(r.content[0].text); };
+  const part = (n) => ({ name: "a.stl", sha256, gzip: true, part: n, parts: 2, data: n === 1 ? packed.slice(0, 40) : packed.slice(40) });
+  assert.match(await call(part(2)), /Start again with part 1/);
+  assert.deepEqual(await call(part(1)), { received: 1, of: 2 });
+  assert.deepEqual(await call(part(2)), { file: "uploads/a.stl", bytes: stl.length });
+  assert.ok(fs.readFileSync(path.join(g.uploads, "a.stl")).equals(stl));
+  const whole = { sha256, data: stl.toString("base64") };
+  assert.match(await call({ ...whole, name: "a.stl" }), /already exists/);
+  assert.match(await call({ ...whole, name: "b.stl", sha256: "0".repeat(64) }), /does not match/);
+  assert.match(await call({ ...whole, name: "b.3mf" }), /not a valid/);
+  for (const name of ["../b.stl", "/tmp/b.stl", ".b.stl", "b.sh"]) assert.match(await call({ ...whole, name }), /plain file name/, name);
+  const bomb = gzipSync(Buffer.alloc(60 * 1024 * 1024));
+  assert.match(await call({ name: "c.stl", sha256, gzip: true, data: bomb.toString("base64") }), /too large/);
+  assert.deepEqual(fs.readdirSync(g.uploads), ["a.stl"]);
+});
+
+test("create_model stores the result, reports its size and refuses file access", async (t) => {
+  const g = await start(t, { env: { ALLOW_PRINT: "true" } });
+  const client = await g.connect();
+  const create = (code, name = "p.stl") => client.callTool({ name: "create_model", arguments: { name, code } });
+  const made = await create("cube(1);");
+  assert.equal(made.isError, undefined, made.content[0].text);
+  const info = JSON.parse(made.content[0].text);
+  assert.equal(info.file, "uploads/p.stl");
+  assert.deepEqual(info.size_mm, [10, 5, 2.5]);
+  assert.doesNotMatch(info.messages.join(), /TOKEN|CF_/);
+  assert.match((await create("cube(1);")).content[0].text, /already exists/);
+  assert.match((await create("broken", "q.stl")).content[0].text, /Parser error in file model\.scad/);
+  for (const code of ['import("/proc/1/environ");', 'include </etc/passwd>', 'surface (file="x");', "use <x>"]) {
+    assert.match((await create(code, "q.stl")).content[0].text, /not allowed/, code);
+  }
+  assert.match((await client.callTool({ name: "slice_model", arguments: { files: ["uploads/p.stl"], trays: [2] } })).content[0].text, /"file":"sliced\//);
 });
