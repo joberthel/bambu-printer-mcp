@@ -92,7 +92,7 @@ BambuImplementation.prototype.getSafetyStatus = async function () {
       BAMBU_CLIENT_CERT: "/nonexistent", BAMBU_CLIENT_KEY: "/nonexistent",
       BAMBU_TEMPLATE_3MF: "", BAMBU_TEMPLATE_3MF_PATH: "", BAMBU_SLICER_PROFILE: "", BAMBU_SLICER_TYPE: "bambustudio",
       SLICER_TYPE: slicerType, SLICER_PATH: executable, BAMBU_PROFILES_ROOT: profilesRoot, BAMBU_SLICER_PROFILE_DIRS: "",
-      BAMBU_CONFIRMATION_TIMEOUT_MS: "", ...env,
+      BAMBU_CONFIRMATION_TIMEOUT_MS: "", BAMBU_AUTO_CONFIRM: "", ...env,
     },
     stderr: "pipe",
   });
@@ -187,6 +187,14 @@ test("human hardware confirmation waits ten minutes by default instead of the SD
   assert.equal(result.isError, undefined, result.content?.[0]?.text);
   assert.ok(server.elicitations().length > 0, "clearing hardware errors must ask for human confirmation");
   assert.deepEqual([...new Set(server.elicitations().map((call) => call.timeout))], [600000]);
+  assert.equal(server.events().filter((event) => event.action === "publish").length, 1);
+});
+
+test("BAMBU_AUTO_CONFIRM=1 clears hardware errors without asking, even without elicitation support", async (t) => {
+  const server = await start(t, { elicitation: false, env: { BAMBU_AUTO_CONFIRM: "1" } });
+  const result = await server.clear();
+  assert.equal(result.isError, undefined, result.content?.[0]?.text);
+  assert.deepEqual(server.elicitations(), []);
   assert.equal(server.events().filter((event) => event.action === "publish").length, 1);
 });
 

@@ -1735,6 +1735,12 @@ class BambuPrinterMCPServer {
     );
 
     this.bambu = new BambuImplementation(async message => {
+      // Fork: some clients (e.g. on iPad) never show elicitation dialogs, so the call would hang until the timeout.
+      // Opt-in only: whoever enables this must check the printer before clearing errors.
+      if (parseBooleanEnv(process.env.BAMBU_AUTO_CONFIRM, false)) {
+        console.error(`[auto-confirm] ${message}`);
+        return true;
+      }
       try {
         const response = await this.server.elicitInput({
           mode: "form",
