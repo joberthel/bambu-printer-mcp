@@ -156,10 +156,14 @@ def not_applied(applied, config):
 def slice_model(req):
     inputs, output, plate = req["inputs"], req["output"], int(req.get("plate", 1))
     trays, slots = req["trays"], req["slots"]
+    project = read_project(inputs[0]) if inputs[0].lower().endswith(".3mf") else {}
+    # The designer's preset for another printer ("0.16mm High Quality @BBL X1C") has a P2S counterpart of the same name.
+    designed_with = str(project.get("print_settings_id") or "")
+    counterpart = designed_with.split(" @")[0] + " @BBL P2S"
+    if not req.get("process") and req.get("keep_designer_settings", True) and counterpart in process_names():
+        req = {**req, "process": counterpart}
     machine, process_name = resolve(MACHINE), pick_process(req.get("process"))
     process = resolve(process_name)
-
-    project = read_project(inputs[0]) if inputs[0].lower().endswith(".3mf") else {}
     colours = project.get("filament_colour") or []
     if colours and len(colours) != len(trays):
         types = project.get("filament_type") or []
@@ -257,7 +261,7 @@ def slice_model(req):
 
     header = lambda pattern: (re.search(pattern, gcode) or [None, None])[1]
     return {
-        "process": process_name, "plate_index": plate - 1, "ams_mapping": trays, "filaments": chosen,
+        "process": process_name, "designed_with": designed_with or None, "plate_index": plate - 1, "ams_mapping": trays, "filaments": chosen,
         "used_filaments": [u + 1 for u in used] or [1],
         "time": header(r"total estimated time: ([^\n;]+)"), "weight_g": header(r"; total filament weight \[g\] : ([^\n]+)"),
         "layers": header(r"; total layer number: (\d+)"), "supports": config.get("enable_support") == "1",

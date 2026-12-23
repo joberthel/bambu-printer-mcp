@@ -30,7 +30,7 @@ COPY patches ./patches
 RUN npm ci --omit=dev --no-audit --no-fund && npm cache clean --force
 
 COPY dist ./dist
-COPY docker/gateway.mjs ./docker/gateway.mjs
+COPY docker/gateway.mjs docker/catalog.mjs ./docker/
 COPY docker/slicer ./docker/slicer
 
 # Named volumes take their owner from these folders.

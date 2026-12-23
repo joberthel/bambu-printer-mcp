@@ -65,9 +65,10 @@ Auf claude.ai im Browser unter den Connectors einen eigenen Connector mit `https
 
 ## Benutzung
 
-Modelle kommen auf drei Wegen auf den Server:
+Modelle kommen auf vier Wegen auf den Server:
 
 - **Selbst ablegen:** STL- und 3MF-Dateien in `docker/models/` (oder `MODELS_PATH`).
+- **Aus dem Internet:** `search_models`, `get_model` und `download_model`, siehe unten.
 - **Von Claude konstruiert:** `create_model` baut aus OpenSCAD-Code eine STL.
 - **Von Claude hochgeladen:** `upload_model` für kleine Dateien, weil der Inhalt durch den Chat läuft.
 
@@ -77,6 +78,7 @@ Zum Beispiel:
 
 | Tool | Zweck |
 |---|---|
+| `search_models`, `get_model`, `download_model` | Modelle im Internet suchen, ansehen, laden |
 | `create_model`, `upload_model` | Modelle erzeugen oder hochladen, landen in `uploads/` |
 | `list_models` | Dateien in `models/`, `uploads/` und fertige Slices in `sliced/` |
 | `list_slice_settings` | Bambu-Studio-Einstellungen und Prozessprofile suchen |
@@ -85,7 +87,18 @@ Zum Beispiel:
 | `get_printer_status`, `get_printer_filaments`, `camera_snapshot`, `list_printer_files` | Überwachen |
 | `pause_print`, `resume_print`, `cancel_print`, `skip_objects`, `set_light` | Steuern |
 
-Mit `ALLOW_PRINT=false` entfallen Hochladen, Slicen und Drucken.
+Mit `ALLOW_PRINT=false` entfallen Modellsuche, Hochladen, Slicen und Drucken.
+
+### Modellsuche
+
+| Seite | Suchen und ansehen | Herunterladen |
+|---|---|---|
+| MakerWorld | immer | mit `MAKERWORLD_TOKEN` |
+| Printables | immer | nur selbst im Browser, dort sperrt ein Bot-Schutz |
+
+Thingiverse fehlt, weil dessen Bot-Schutz zeitweise auch die offizielle Schnittstelle sperrt.
+
+`MAKERWORLD_TOKEN` ist der Wert des Cookies `token` von `makerworld.com`: im Browser anmelden, Entwicklertools öffnen, unter Application bzw. Speicher → Cookies kopieren. Es ist so viel wert wie ein Passwort und läuft nach einigen Monaten ab. Es bleibt im Gateway, Claude und der Slicer sehen es nicht. MakerWorld bietet dafür keine offizielle Schnittstelle, sie kann sich also jederzeit ändern.
 
 ## Gut zu wissen
 

@@ -19,6 +19,7 @@ services:
       CF_ACCESS_AUD: ${CF_ACCESS_AUD:?set in .env}
       ALLOWED_EMAILS: ${ALLOWED_EMAILS:-}
       ALLOW_PRINT: ${ALLOW_PRINT:-false}
+      MAKERWORLD_TOKEN: ${MAKERWORLD_TOKEN:-}
       TZ: ${TZ:-Europe/Berlin}
     volumes:
       - ${MODELS_PATH:-./models}:/models:ro
